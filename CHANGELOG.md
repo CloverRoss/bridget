@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- mg-f3e7 bridget-gateway-watchdog no longer kickstarts a slept-but-healthy
+  bridge (and pages mayor DEAD) on every wake from a long sleep. Its wake
+  skip only read pogod's `system_wake` event, which pogod logs a few
+  seconds AFTER the wake that also fires the watchdog, so the check lost
+  the race. It now also reads `sysctl -n kern.waketime` (set the instant
+  the host wakes; override `BRIDGET_GATEWAY_WATCHDOG_WAKETIME_CMD`) and
+  skips if either source shows a wake within 20m.
+
 ### Added
 
 - mg-c1d5 DM gap backfill on reconnect — the fix for the actual data

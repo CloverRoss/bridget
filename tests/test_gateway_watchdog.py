@@ -107,7 +107,8 @@ def sandbox(tmp_path):
             (d / 'cooldown').write_text(str(int(time.time()) - secs_ago))
 
         def run(self, *args, wakes=0, uptime=A_MONTH, service_uptime=A_MONTH,
-                boot_cmd=None, **env_extra):
+                boot_cmd=None, woke_secs_ago=A_MONTH, waketime_cmd=None,
+                **env_extra):
             env = dict(os.environ)
             env['FAKE_KICK'] = str(d / 'kicked')
             env['FAKE_MAIL'] = str(d / 'mailed')
@@ -130,6 +131,13 @@ def sandbox(tmp_path):
                 'BRIDGET_GATEWAY_WATCHDOG_BOOT_CMD': (
                     boot_cmd if boot_cmd is not None
                     else f'echo {int(time.time()) - uptime}'
+                ),
+                # Kernel wake time is stubbed for the same reason: the suite
+                # usually runs on a laptop that woke minutes ago, and the real
+                # value would silence every fault case.
+                'BRIDGET_GATEWAY_WATCHDOG_WAKETIME_CMD': (
+                    waketime_cmd if waketime_cmd is not None
+                    else f'echo {int(time.time()) - woke_secs_ago}'
                 ),
                 'BRIDGET_GATEWAY_WATCHDOG_SERVICE_UPTIME_CMD': (
                     'true' if service_uptime is None else f'echo {service_uptime}'
@@ -290,6 +298,53 @@ def test_recent_wake_still_clears_a_stuck_alert_on_positive_proof(sandbox):
     assert r.state_name == 'ok'
     assert len(r.mailed) == 1
     assert 'CLEARED' in r.mailed[0]
+
+
+def test_kernel_waketime_suppresses_the_heal_before_pogod_logs_the_wake(sandbox):
+    """mg-f3e7: pogod logs system_wake a few seconds AFTER the host wakes,
+    and the watchdog fires on that same wake — so the event log is still
+    empty when it looks. kern.waketime is set the instant the host wakes:
+    10s ago with a 2h-stale heartbeat is a slept channel, not a dead one."""
+    sandbox.write_heartbeat(age_secs=7200)
+    r = sandbox.run(wakes=0, woke_secs_ago=10)
+    assert r.rc == 0
+    assert r.kicked == []
+    assert r.mailed == []
+    assert 'kern.waketime' in r.log
+
+
+def test_kernel_waketime_in_macos_format_is_parsed(sandbox):
+    """The real sysctl prints `{ sec = N, usec = M } <date>`; the u-sec field
+    must not be mistaken for the epoch."""
+    sandbox.write_heartbeat(age_secs=7200)
+    woke = int(time.time()) - 10
+    r = sandbox.run(waketime_cmd=f'echo {{ sec = {woke}, usec = 621001 }} Sat Dec 19')
+    assert r.kicked == []
+    assert r.mailed == []
+
+
+def test_old_kernel_waketime_does_not_excuse_a_dead_gateway(sandbox):
+    sandbox.write_heartbeat(age_secs=7200)
+    r = sandbox.run(wakes=0, woke_secs_ago=3 * 3600)
+    assert len(r.kicked) == 1
+    assert len(r.mailed) == 1
+
+
+def test_never_slept_or_unreadable_waketime_does_not_suppress(sandbox):
+    sandbox.write_heartbeat(age_secs=7200)
+    r = sandbox.run(waketime_cmd='echo { sec = 0, usec = 0 }')
+    assert len(r.kicked) == 1
+    (sandbox.dir / 'kicked').unlink()
+    (sandbox.dir / 'cooldown').unlink()
+    r = sandbox.run(waketime_cmd='false')
+    assert len(r.kicked) == 1
+
+
+def test_future_kernel_waketime_is_ignored(sandbox):
+    sandbox.write_heartbeat(age_secs=7200)
+    r = sandbox.run(woke_secs_ago=-3600)
+    assert len(r.kicked) == 1
+    assert 'wake time in the future' in r.log
 
 
 def test_overnight_shutdown_does_not_fire(sandbox):

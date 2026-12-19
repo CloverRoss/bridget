@@ -55,7 +55,7 @@
 #   back on its own, so it is not an option here at any severity.
 #
 # THE SIGNALS, IN ORDER
-#   1. recent system_wake   -> skip (a stale stamp right after a wake is
+#   1. recent wake (pogo system_wake event OR kern.waketime) -> skip (a stale stamp right after a wake is
 #                              EXPECTED, not a fault), but still CLEAR a stale
 #                              alert state if the heartbeat is fresh AND
 #                              carries a finite latency
@@ -93,6 +93,15 @@ STALE_SECS="${BRIDGET_GATEWAY_WATCHDOG_STALE_SECS:-300}"          # see "WHY 300
 SERVICE="${BRIDGET_GATEWAY_WATCHDOG_SERVICE:-com.pogo.discord-bridge}"
 KICKSTART_CMD="${BRIDGET_GATEWAY_WATCHDOG_KICKSTART_CMD:-launchctl}"
 WAKE_CMD="${BRIDGET_GATEWAY_WATCHDOG_WAKE_CMD:-pogo events list --since=20m --type=system_wake --json}"
+# The KERNEL's own last-wake time (mg-f3e7). pogod logs its system_wake event a
+# few seconds AFTER the host wakes, and this watchdog fires on that same wake —
+# so WAKE_CMD alone races it, reads the event log too early, sees no wake, and
+# declares a healthy-but-slept gateway DEAD (observed 2026-12-19 07:00:02Z and
+# 13:59:15Z, system_wake logged 12s and 2.5s later respectively). kern.waketime
+# is set by the kernel the instant the host wakes, so it cannot lose that race.
+# Prints `{ sec = N, usec = M } <date>`; a bare epoch is accepted for the suite.
+WAKETIME_CMD="${BRIDGET_GATEWAY_WATCHDOG_WAKETIME_CMD:-sysctl -n kern.waketime}"
+WAKE_WINDOW_SECS="${BRIDGET_GATEWAY_WATCHDOG_WAKE_WINDOW_SECS:-1200}"  # 20m, same as WAKE_CMD's --since
 MAIL_CMD="${BRIDGET_GATEWAY_WATCHDOG_MAIL_CMD:-script -q /dev/null mg}"
 # How long the host has been RUNNING, which is the only clock on which a silent
 # gateway means anything. `sysctl -n kern.boottime` prints
@@ -154,6 +163,19 @@ boot_epoch() {
   # a boot in 1970, i.e. an uptime of 56 years, i.e. no suppression ever.
   sec=$(printf '%s\n' "$out" | sed -n 's/^[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -1)
   case "$sec" in (''|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$sec"
+}
+
+# wake_epoch — unix time the host last woke from sleep, per the kernel, or
+# NOTHING if it cannot be read (or the host has never slept: sec = 0). Same
+# first-run-of-digits parse as boot_epoch, for the same u-sec reason.
+wake_epoch() {
+  local out sec
+  out=$(${=WAKETIME_CMD} 2>/dev/null)
+  [ -n "$out" ] || return 1
+  sec=$(printf '%s\n' "$out" | sed -n 's/^[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -1)
+  case "$sec" in (''|*[!0-9]*) return 1 ;; esac
+  [ "$sec" -gt 0 ] || return 1
   printf '%s\n' "$sec"
 }
 
@@ -327,13 +349,35 @@ gateway_live() {
 #    sleep is allowed to CLEAR here. Without that the state machine pins on
 #    'dead' across a laptop's constant DarkWakes and the NEXT genuine death
 #    produces no fresh transition at all, i.e. the alarm masks itself.
+#
+#    TWO sources, either one is enough: pogod's system_wake events, and the
+#    kernel's kern.waketime (mg-f3e7). The kernel value exists because pogod
+#    logs its event seconds AFTER the wake that also fires this watchdog, so
+#    the event check alone loses that race on exactly the ticks it exists for.
+#    The window is the same 20m either way. A wake time in the future (beyond
+#    BOOT_SLOP_SECS) is a misparse or a broken clock and is ignored — believing
+#    it would mean "just woke", the one value that silences every tick.
 WAKES=$(${=WAKE_CMD} 2>/dev/null | grep -c '"event_type"')
+WAKE_REASON=""
 if [ "${WAKES:-0}" -gt 0 ]; then
+  WAKE_REASON="$WAKES system_wake event(s)"
+fi
+WAKE_EPOCH=$(wake_epoch)
+if [ -n "$WAKE_EPOCH" ]; then
+  SINCE_WAKE=$(( $(date -u +%s) - WAKE_EPOCH ))
+  if [ "$SINCE_WAKE" -lt $(( -BOOT_SLOP_SECS )) ]; then
+    log "wake check: '$WAKETIME_CMD' reported a wake time in the future ($WAKE_EPOCH) — ignoring it"
+  elif [ "$SINCE_WAKE" -lt "$WAKE_WINDOW_SECS" ]; then
+    [ "$SINCE_WAKE" -lt 0 ] && SINCE_WAKE=0
+    WAKE_REASON="${WAKE_REASON:+$WAKE_REASON; }kern.waketime ${SINCE_WAKE}s ago"
+  fi
+fi
+if [ -n "$WAKE_REASON" ]; then
   if gateway_live; then
-    log "ok skip — host woke within 20m ($WAKES system_wake event(s)); discord.py owns the reconnect. Gateway heartbeat age=${HB_AGE}s (<= ${STALE_SECS}s) with latency=${HB_LAT}s is proof of traffic, so the alert state is still allowed to clear here."
+    log "ok skip — host woke within 20m ($WAKE_REASON); discord.py owns the reconnect. Gateway heartbeat age=${HB_AGE}s (<= ${STALE_SECS}s) with latency=${HB_LAT}s is proof of traffic, so the alert state is still allowed to clear here."
     report_ok
   else
-    log "ok skip — host woke within 20m ($WAKES system_wake event(s)); discord.py owns the reconnect. Gateway heartbeat age=${HB_AGE:-unreadable}s latency=${HB_LAT:-none} is NOT proof of liveness, but a sleep explains that — no verdict either way, alert state left as it stands."
+    log "ok skip — host woke within 20m ($WAKE_REASON); discord.py owns the reconnect. Gateway heartbeat age=${HB_AGE:-unreadable}s latency=${HB_LAT:-none} is NOT proof of liveness, but a sleep explains that — no verdict either way, alert state left as it stands."
   fi
   exit 0
 fi
